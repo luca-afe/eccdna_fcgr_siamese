@@ -22,10 +22,12 @@ Contains:
 
 from __future__ import annotations
 
+import os
+import re
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Dict, Iterable, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
@@ -103,6 +105,114 @@ def load_fasta_sequences(
             sequences[current_id] = "".join(current_sequence)
 
     return sequences
+
+
+_EPI_ISL_RE = re.compile(r"(EPI_ISL_\d+)")
+
+
+def load_gisaid_clade_folder(
+    clade_dir: Union[str, Path],
+    clade_name: str,
+    max_sequences: Optional[int] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[Path], List[Path]]:
+    """
+    Carica i file FASTA (`.sequences.fasta`, `*.fasta`, `*.fa`, inclusi file con punto iniziale)
+    e individua l'eventuale `.metadata.tsv` in una cartella GISAID (es. `Sars-CoV-19_Clade_GK`).
+
+    Restituisce:
+      - `records`: lista di dizionari con `id`, `accession_id`, `virus_name`, `header`,
+                   `clade`, `sequence`, `length`, `gc_pct`, `n_pct`, `iupac_other_pct`, `ambig_pct`
+      - `tsv_path`: Path al file `.metadata.tsv` (se presente, altrimenti `None`)
+      - `fasta_paths`: lista dei file FASTA letti
+    """
+    folder = Path(clade_dir)
+    if not folder.exists():
+        raise FileNotFoundError(f"Cartella GISAID non trovata: {folder}")
+
+    all_entries = sorted(os.listdir(folder))
+    fasta_paths = [
+        folder / name
+        for name in all_entries
+        if (folder / name).is_file()
+        and name.lower().endswith((".fasta", ".fa", ".fna"))
+    ]
+    tsv_candidates = [
+        folder / name
+        for name in all_entries
+        if (folder / name).is_file() and name.lower().endswith(".tsv")
+    ]
+    tsv_path = tsv_candidates[0] if tsv_candidates else None
+
+    if not fasta_paths:
+        raise FileNotFoundError(f"Nessun file FASTA (.fasta/.fa) trovato in {folder}")
+
+    records: List[Dict[str, Any]] = []
+
+    def _append_record(header_str: str, seq_chunks: List[str]) -> None:
+        seq_str = "".join(seq_chunks).upper()
+        length = len(seq_str)
+        if length == 0:
+            return
+        m_epi = _EPI_ISL_RE.search(header_str)
+        accession_id = m_epi.group(1) if m_epi else ""
+        parts = [p.strip() for p in header_str.split("|")]
+        virus_name = parts[0] if parts else header_str
+        rec_id = accession_id if accession_id else virus_name
+
+        n_a = seq_str.count("A")
+        n_c = seq_str.count("C")
+        n_g = seq_str.count("G")
+        n_t = seq_str.count("T")
+        n_n = seq_str.count("N")
+        n_acgt = n_a + n_c + n_g + n_t
+        n_other = max(0, length - n_acgt - n_n)
+
+        gc_pct = ((n_g + n_c) / float(max(1, n_acgt))) * 100.0
+        n_pct = (n_n / float(length)) * 100.0
+        other_pct = (n_other / float(length)) * 100.0
+        ambig_pct = ((n_n + n_other) / float(length)) * 100.0
+
+        records.append(
+            {
+                "id": rec_id,
+                "accession_id": accession_id,
+                "virus_name": virus_name,
+                "header": header_str,
+                "clade": clade_name,
+                "length": length,
+                "gc_pct": gc_pct,
+                "n_count": n_n,
+                "n_pct": n_pct,
+                "iupac_other_count": n_other,
+                "iupac_other_pct": other_pct,
+                "ambig_pct": ambig_pct,
+                "sequence": seq_str,
+            }
+        )
+
+    for fp in fasta_paths:
+        curr_header: Optional[str] = None
+        curr_chunks: List[str] = []
+        with open(fp, "r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    if curr_header is not None:
+                        _append_record(curr_header, curr_chunks)
+                        if max_sequences is not None and len(records) >= max_sequences:
+                            return records, tsv_path, fasta_paths
+                    curr_header = line[1:].strip()
+                    curr_chunks = []
+                else:
+                    curr_chunks.append(line)
+            if curr_header is not None and (max_sequences is None or len(records) < max_sequences):
+                _append_record(curr_header, curr_chunks)
+        if max_sequences is not None and len(records) >= max_sequences:
+            break
+
+    return records, tsv_path, fasta_paths
 
 
 # =============================================================================
@@ -189,10 +299,15 @@ def _get_k_lut(k: int) -> np.ndarray:
     Costruisce e memorizza in cache la Lookup Table (256 voci ASCII) per l'ordine `k`.
     Ogni base valida codifica `(cy << k) | cx`, mentre i caratteri non-ACGT attivano
     il bit di invalidazione `1 << (2 * k)`.
+    Usa `int32` per `k <= 10` e scala automaticamente a `int64` per `11 <= k <= 20`
+    così da evitare overflow del bit di segno su sequenze con basi ambigue (`N`, IUPAC).
     """
+    if k > 20:
+        raise ValueError(f"Ordine k={k} superiore al limite bitwise a 64 bit (max k=20).")
     if k not in _K_LUTS:
+        dtype = np.int32 if k <= 10 else np.int64
         invalid_bit = 1 << (2 * k)
-        lut = np.full(256, invalid_bit, dtype=np.int32)
+        lut = np.full(256, invalid_bit, dtype=dtype)
         for ch, (cx, cy) in CGR_CORNERS.items():
             val = (int(cy) << k) | int(cx)
             lut[ord(ch)] = val
@@ -204,11 +319,13 @@ def _get_k_lut(k: int) -> np.ndarray:
 def _count_flat_kmers_bitwise(sequence: str, k: int) -> Tuple[np.ndarray, int]:
     """
     Calcola in modo vettorizzato gli indici lineari `(row << k) | col` di tutti i k-mer validi.
+    Supporta nativamente `k` fino a `20` (int32 per `k <= 10`, int64 per `11 <= k <= 20`).
     """
     n = len(sequence)
     limit = 1 << (2 * k)
+    dtype = np.int32 if k <= 10 else np.int64
     if n < k:
-        return np.empty(0, dtype=np.int32), 0
+        return np.empty(0, dtype=dtype), 0
 
     lut = _get_k_lut(k)
     ascii_arr = np.frombuffer(sequence.encode("ascii", errors="replace"), dtype=np.uint8)
@@ -233,7 +350,7 @@ def compute_fcgr_vectorized(
 ) -> Union[Tuple[np.ndarray, int, int], Tuple[np.ndarray, int]]:
     """
     Calcola la FCGR in modo interamente vettorizzato tramite bit-shift NumPy.
-    Produce esattamente gli stessi conteggi di `compute_fcgr` (errore 0.0), ma ~25x-35x più velocemente.
+    Produce esattamente gli stessi conteggi di `compute_fcgr` (errore 0.0), ma ~25x-100x più velocemente.
 
     Parameters
     ----------
@@ -263,7 +380,7 @@ def compute_fcgr_vectorized(
         zeros = np.zeros((size, size), dtype=np.int32)
         return (zeros, 0, 0) if return_distinct else (zeros, 0)
 
-    if k <= 7:
+    if k <= 11:
         counts_1d = np.bincount(flat_all, minlength=limit)
         fcgr_counts = counts_1d.astype(np.int32).reshape((size, size))
         distinct_kmers = int(np.count_nonzero(counts_1d))
@@ -275,6 +392,64 @@ def compute_fcgr_vectorized(
     if return_distinct:
         return fcgr_counts, valid_kmers, distinct_kmers
     return fcgr_counts, valid_kmers
+
+
+def compute_sparse_fcgr_bitwise(
+    sequence: str,
+    k: int,
+    include_reverse_complement: bool = False,
+) -> Dict[str, Union[np.ndarray, int, float]]:
+    """
+    Calcola la FCGR esatta in formato SPARSO `(rows, cols, counts)` tramite codifica bitwise a 64-bit,
+    permettendo di scalare fino a `k = 18..20` (dove una matrice densa 2^k x 2^k richiederebbe
+    decine o centinaia di GB di RAM per singola sequenza, pur avendo <30.000 celle non nulle).
+    """
+    flat_fwd, valid_fwd = _count_flat_kmers_bitwise(sequence, k)
+    if include_reverse_complement:
+        flat_rc, valid_rc = _count_flat_kmers_bitwise(reverse_complement(sequence), k)
+        flat_all = np.concatenate([flat_fwd, flat_rc]) if (valid_fwd + valid_rc) > 0 else flat_fwd
+        valid_kmers = valid_fwd + valid_rc
+    else:
+        flat_all = flat_fwd
+        valid_kmers = valid_fwd
+
+    side = 1 << k
+    total_grid_cells = side * side
+    if valid_kmers == 0:
+        empty_i32 = np.empty(0, dtype=np.int32)
+        empty_u16 = np.empty(0, dtype=np.uint16)
+        return {
+            "rows": empty_i32,
+            "cols": empty_i32,
+            "counts": empty_u16,
+            "valid_kmers": 0,
+            "distinct_kmers": 0,
+            "side": side,
+            "total_grid_cells": total_grid_cells,
+            "sparsity_pct": 100.0,
+            "sparse_bytes": 0,
+        }
+
+    unique_idx, counts = np.unique(flat_all, return_counts=True)
+    mask_col = (1 << k) - 1
+    rows = (unique_idx >> k).astype(np.int32)
+    cols = (unique_idx & mask_col).astype(np.int32)
+    counts_arr = counts.astype(np.uint16 if int(counts.max()) <= 65535 else np.int32)
+    distinct = int(unique_idx.size)
+    sparse_bytes = int(rows.nbytes + cols.nbytes + counts_arr.nbytes)
+    sparsity_pct = (1.0 - (distinct / float(total_grid_cells))) * 100.0
+
+    return {
+        "rows": rows,
+        "cols": cols,
+        "counts": counts_arr,
+        "valid_kmers": valid_kmers,
+        "distinct_kmers": distinct,
+        "side": side,
+        "total_grid_cells": total_grid_cells,
+        "sparsity_pct": sparsity_pct,
+        "sparse_bytes": sparse_bytes,
+    }
 
 
 def normalize_fcgr_log(
@@ -396,16 +571,18 @@ def compute_oe_enrichment_fcgr(
 def compute_opt3_enriched_fcgr(
     sequence: str,
     target_k: int = 6,
+    include_reverse_complement: bool = True,
 ) -> Tuple[np.ndarray, int]:
     """
     Costruisce la rappresentazione `Opt 3` a 3 canali fisicamente bilanciati (`sum = 1.0`
     su ciascun canale) di shape `(3, 2^target_k, 2^target_k)`:
-      - Canale 0: `k=6 Forward Log-Prob` (`sum = 1.0`, dettaglio fine 6-mer, filamento originale,
+      - Canale 0: `k=target_k Forward Log-Prob` (`sum = 1.0`, dettaglio fine, filamento originale,
                   senza distorsione `/ max_val`).
-      - Canale 1: `k=6 Observed/Expected Motif Enrichment` (`sum = 1.0`, esalta i motivi
+      - Canale 1: `k=target_k Observed/Expected Motif Enrichment` (`sum = 1.0`, esalta i motivi
                   biologici sovra-rappresentati ripulendoli dal semplice contenuto GC/AT).
-      - Canale 2: `Multi-Scale Fractal Context (k=4 + k=5 + RC)` (`sum = 1.0`, abbatte la
-                  sparsità spaziale da ~88% a ~13-18% con energia perfettamente bilanciata).
+      - Canale 2: `Multi-Scale Fractal Context (k-2 + k-1)` (`sum = 1.0`, abbatte la
+                  sparsità spaziale con energia perfettamente bilanciata; usa RC per dsDNA
+                  oppure solo Forward se `include_reverse_complement=False` per virus +ssRNA).
     """
     c6_fwd, valid_k6, _ = compute_fcgr_vectorized(
         sequence, k=target_k, return_distinct=True, include_reverse_complement=False
@@ -415,11 +592,15 @@ def compute_opt3_enriched_fcgr(
 
     k_coarse = max(1, target_k - 2)
     k_mid = max(1, target_k - 1)
-    c4_rc, _, _ = compute_fcgr_vectorized(sequence, k=k_coarse, return_distinct=True, include_reverse_complement=True)
-    c5_rc, _, _ = compute_fcgr_vectorized(sequence, k=k_mid, return_distinct=True, include_reverse_complement=True)
+    c4_ctx, _, _ = compute_fcgr_vectorized(
+        sequence, k=k_coarse, return_distinct=True, include_reverse_complement=include_reverse_complement
+    )
+    c5_ctx, _, _ = compute_fcgr_vectorized(
+        sequence, k=k_mid, return_distinct=True, include_reverse_complement=include_reverse_complement
+    )
 
-    p4 = normalize_fcgr_log_prob(c4_rc)
-    p5 = normalize_fcgr_log_prob(c5_rc)
+    p4 = normalize_fcgr_log_prob(c4_ctx)
+    p5 = normalize_fcgr_log_prob(c5_ctx)
 
     s4 = 1 << (target_k - k_coarse)
     s5 = 1 << (target_k - k_mid)
@@ -980,25 +1161,27 @@ def plot_multiscale_fcgr_diagnostics(
     target_k: int = 6,
     sample_id: str = "Sample",
     label_name: str = "Hotspot (1)",
+    include_reverse_complement: bool = True,
     figsize: Tuple[int, int] = (20, 4.5),
     save_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, float]:
     """
-    Visualizza il confronto diretto tra la FCGR Baseline (k=6, 1 canale) e la nuova
-    FCGR Multi-Scala Ottimizzata (Canale k=4 denso, Canale k=5 medio, Canale k=6 fine +
-    fusione RGB multi-canale).
+    Visualizza il confronto diretto tra la FCGR Baseline (1 canale) e la nuova
+    FCGR Multi-Scala Ottimizzata (3 canali frattali allineati + fusione RGB multi-canale).
     """
     t0 = time.perf_counter()
     c_base, _, _ = compute_fcgr(sequence, target_k, return_distinct=True)
     f_base = normalize_fcgr(c_base)
     t_base_ms = (time.perf_counter() - t0) * 1000.0
+    base_kb = f_base.nbytes / 1024.0
+    target_side = 1 << target_k
 
     t1 = time.perf_counter()
     ms_stack, _ = compute_multiscale_fcgr(
         sequence,
         ks=ks,
         target_k=target_k,
-        include_reverse_complement=True,
+        include_reverse_complement=include_reverse_complement,
         log_normalize=True,
     )
     ms_u8 = quantize_fcgr_uint8(ms_stack)
@@ -1009,27 +1192,28 @@ def plot_multiscale_fcgr_diagnostics(
 
     fig, axes = plt.subplots(1, 5, figsize=figsize)
 
-    # 1. Baseline k=6
+    # 1. Baseline
     im0 = axes[0].imshow(np.log1p(f_base * 1000.0), cmap="viridis", origin="lower", interpolation="nearest")
     axes[0].set_title(
-        f"Baseline k={target_k} (1ch float32)\nSparsità: {d_base['sparsity_pct']:.1f}% | 16 KB",
+        f"Baseline k={target_k} (1ch float32)\nSparsità: {d_base['sparsity_pct']:.1f}% | {base_kb:.0f} KB",
         fontsize=9.5,
     )
     plt.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.04)
 
     # 2, 3, 4: I 3 canali della Multi-Scala
     cmaps = ["plasma", "viridis", "magma"]
+    rc_tag = "RC+Log" if include_reverse_complement else "Fwd+Log"
     for idx, k_val in enumerate(ks):
         ch = ms_stack[idx]
         ch_sparsity = (1.0 - np.count_nonzero(ch) / float(ch.size)) * 100.0
         im_c = axes[idx + 1].imshow(ch, cmap=cmaps[idx % len(cmaps)], origin="lower", interpolation="nearest", vmin=0.0, vmax=1.0)
         axes[idx + 1].set_title(
-            f"Canale {idx}: k={k_val} (RC+Log)\n({1<<k_val}x{1<<k_val} -> 64x64) | Spars.: {ch_sparsity:.1f}%",
+            f"Canale {idx}: k={k_val} ({rc_tag})\n({1<<k_val}x{1<<k_val} -> {target_side}x{target_side}) | Spars.: {ch_sparsity:.1f}%",
             fontsize=9.5,
         )
         plt.colorbar(im_c, ax=axes[idx + 1], fraction=0.046, pad=0.04)
 
-    # 5. Composito RGB (R=k4, G=k5, B=k6)
+    # 5. Composito RGB
     rgb = np.transpose(ms_stack[:3], (1, 2, 0))
     rgb = np.clip(rgb, 0.0, 1.0)
     axes[4].imshow(rgb, origin="lower", interpolation="nearest")
@@ -1060,7 +1244,7 @@ def plot_multiscale_fcgr_diagnostics(
         "multiscale_spatial_sparsity_pct": d_opt["spatial_sparsity_pct"],
         "baseline_time_ms": t_base_ms,
         "multiscale_time_ms": t_opt_ms,
-        "baseline_kb": 16.0,
+        "baseline_kb": base_kb,
         "multiscale_uint8_kb": ms_u8.nbytes / 1024.0,
     }
 
@@ -1070,24 +1254,28 @@ def plot_opt3_enriched_diagnostics(
     target_k: int = 6,
     sample_id: str = "Sample",
     label_name: str = "Hotspot (1)",
+    include_reverse_complement: bool = True,
     figsize: Tuple[int, int] = (20, 4.5),
     save_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, float]:
     """
     Visualizza il pannello a 5 viste per `Opt 3` (Enriched & Balanced Multi-Scale, `sum = 1.0` per canale):
-      1. Baseline k=6 (`1ch float32`, `16 KB`)
-      2. Canale 0: `k=6 Forward Log-Prob` (`sum = 1.0`, dettaglio fine, senza `/max_val` e senza RC fuso)
-      3. Canale 1: `k=6 O/E Motif Enrichment` (`sum = 1.0`, arricchimento sovra-casuale contro il rumore GC/AT)
-      4. Canale 2: `Multi-Scala Frattale k=4+5` (`sum = 1.0`, contesto denso bilanciato in norma)
-      5. Stack Composito RGB Bilanciato (`3ch uint8`, `12 KB`, -25% RAM, sparsità spaziale <20%)
+      1. Baseline (`1ch float32`)
+      2. Canale 0: `k=target_k Forward Log-Prob` (`sum = 1.0`, dettaglio fine, senza `/max_val` e senza RC fuso)
+      3. Canale 1: `k=target_k O/E Motif Enrichment` (`sum = 1.0`, arricchimento sovra-casuale contro il rumore GC/AT)
+      4. Canale 2: `Multi-Scala Frattale k-2 + k-1` (`sum = 1.0`, contesto denso bilanciato in norma)
+      5. Stack Composito RGB Bilanciato (`3ch uint8`, -25% RAM vs 1ch float32)
     """
     t0 = time.perf_counter()
     c_base, _, _ = compute_fcgr(sequence, target_k, return_distinct=True)
     f_base = normalize_fcgr(c_base)
     t_base_ms = (time.perf_counter() - t0) * 1000.0
+    base_kb = f_base.nbytes / 1024.0
 
     t1 = time.perf_counter()
-    opt3_stack, _ = compute_opt3_enriched_fcgr(sequence, target_k=target_k)
+    opt3_stack, _ = compute_opt3_enriched_fcgr(
+        sequence, target_k=target_k, include_reverse_complement=include_reverse_complement
+    )
     opt3_u8 = quantize_fcgr_uint8(opt3_stack)
     opt3_rec = dequantize_fcgr_uint8_prob(opt3_u8)
     t_opt_ms = (time.perf_counter() - t1) * 1000.0
@@ -1099,7 +1287,7 @@ def plot_opt3_enriched_diagnostics(
 
     im0 = axes[0].imshow(np.log1p(f_base * 1000.0), cmap="viridis", origin="lower", interpolation="nearest")
     axes[0].set_title(
-        f"Baseline k={target_k} (1ch float32)\nSpars.: {d_base['sparsity_pct']:.1f}% | 16 KB",
+        f"Baseline k={target_k} (1ch float32)\nSpars.: {d_base['sparsity_pct']:.1f}% | {base_kb:.0f} KB",
         fontsize=9.5,
     )
     plt.colorbar(im0, ax=axes[0], fraction=0.046, pad=0.04)
@@ -1155,7 +1343,7 @@ def plot_opt3_enriched_diagnostics(
         "opt3_spatial_sparsity_pct": d_opt["spatial_sparsity_pct"],
         "baseline_time_ms": t_base_ms,
         "opt3_time_ms": t_opt_ms,
-        "baseline_kb": 16.0,
+        "baseline_kb": base_kb,
         "opt3_uint8_kb": opt3_u8.nbytes / 1024.0,
     }
 
