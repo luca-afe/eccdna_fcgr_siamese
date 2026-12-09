@@ -342,6 +342,39 @@ def _count_flat_kmers_bitwise(sequence: str, k: int) -> Tuple[np.ndarray, int]:
     return flat_idx, int(flat_idx.size)
 
 
+_BITS_TO_BASE: Dict[Tuple[int, int], str] = {
+    (0, 0): "C",
+    (1, 0): "G",
+    (0, 1): "A",
+    (1, 1): "T",
+}
+
+
+def coord_to_kmer(row: int, col: int, k: int) -> str:
+    """
+    Decodifica in O(k) una coordinata `(row, col)` della nostra matrice FCGR `2^k x 2^k`
+    nella stringa nucleotidica esatta del k-mer corrispondente (biiezione inversa della
+    codifica bitwise, senza dover costruire alcun dizionario di 4^k stringhe).
+    """
+    return "".join(
+        _BITS_TO_BASE[((col >> t) & 1, (row >> t) & 1)] for t in range(k)
+    )
+
+
+def kmer_to_coord(kmer: str) -> Tuple[int, int]:
+    """
+    Converte in O(k) un k-mer valido `ACGT` nella coordinata esatta `(row, col)` della
+    nostra griglia FCGR `2^k x 2^k`.
+    """
+    row = 0
+    col = 0
+    for t, ch in enumerate(kmer.upper()):
+        cx, cy = CGR_CORNERS[ch]
+        col |= int(cx) << t
+        row |= int(cy) << t
+    return row, col
+
+
 def compute_fcgr_vectorized(
     sequence: str,
     k: int,
